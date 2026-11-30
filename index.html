@@ -168,10 +168,10 @@
       <video id="videoCam" autoplay playsinline muted></video>
       <canvas id="canvasProc" style="display:none;"></canvas>
       <div id="estadoCamara" style="font-size:0.82rem; color:var(--muted); margin-bottom:12px; text-align:center;">
-        Listo. Al tocar Medir calcula la distancia al plato y suma a la transecta.
+        Apuntá directo al plato (35,6 cm) con los 4 cuadrados negros y tocá Medir.
       </div>
 
-      <label>Distancia / Altura medida (cm)</label>
+      <label>Altura de pasto medida (cm)</label>
       <div style="display:flex; gap:10px;">
         <input type="number" id="alturaManual" step="0.1" placeholder="Se carga sola o escribí cm" style="margin-bottom:0;">
         <button class="btn btn-primary" style="width:auto; padding:0 20px;" onclick="agregarMuestraManual()">➕ Sumar</button>
@@ -517,82 +517,179 @@
     ctx.drawImage(video, 0, 0, w, h);
     const d = ctx.getImageData(0, 0, w, h).data;
 
-    const lum = new Float32Array(w * h);
-    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-      lum[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    }
-
-    const candidatos = [];
-    const paso = 2;
+    // 1. Grilla de bloques 4x4 adaptada a iluminación de campo (sol directo o nublado)
     const tamBloque = 4;
+    const gw = Math.floor(w / tamBloque);
+    const gh = Math.floor(h / tamBloque);
+    const nCeldas = gw * gh;
+    const lumGrid = new Float32Array(nCeldas);
+    const satGrid = new Float32Array(nCeldas);
 
-    for (let y = tamBloque; y < h - tamBloque * 2; y += paso) {
-      for (let x = tamBloque; x < w - tamBloque * 2; x += paso) {
-        let suma = 0;
-        let minB = 255;
-        let maxB = 0;
+    let sumaLum = 0;
+    let sumaLum2 = 0;
+
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        let sL = 0, sSat = 0;
         for (let dy = 0; dy < tamBloque; dy++) {
+          const rowOff = ((gy * tamBloque + dy) * w + gx * tamBloque) * 4;
           for (let dx = 0; dx < tamBloque; dx++) {
-            const v = lum[(y + dy) * w + (x + dx)];
-            suma += v;
-            if (v < minB) minB = v;
-            if (v > maxB) maxB = v;
+            const i = rowOff + dx * 4;
+            const r = d[i], g = d[i + 1], b = d[i + 2];
+            sL += 0.299 * r + 0.587 * g + 0.114 * b;
+            const maxC = Math.max(r, g, b);
+            const minC = Math.min(r, g, b);
+            sSat += maxC > 0 ? (maxC - minC) / maxC : 0;
           }
         }
-        const promBloque = suma / (tamBloque * tamBloque);
-        const uniformidadInterna = maxB - minB;
-
-        let sumaVec = 0;
-        let nVec = 0;
-        for (let dy = -2; dy < tamBloque + 2; dy++) {
-          for (let dx = -2; dx < tamBloque + 2; dx++) {
-            if (dx >= 0 && dx < tamBloque && dy >= 0 && dy < tamBloque) continue;
-            sumaVec += lum[(y + dy) * w + (x + dx)];
-            nVec++;
-          }
-        }
-        const promVec = nVec ? sumaVec / nVec : promBloque;
-        const contrasteEntorno = Math.abs(promBloque - promVec);
-
-        if (uniformidadInterna <= 42 && contrasteEntorno >= 28) {
-          candidatos.push({
-            x: x + tamBloque / 2,
-            y: y + tamBloque / 2
-          });
-        }
+        const idx = gy * gw + gx;
+        const lProm = sL / 16;
+        lumGrid[idx] = lProm;
+        satGrid[idx] = sSat / 16;
+        sumaLum += lProm;
+        sumaLum2 += lProm * lProm;
       }
     }
 
-    if (candidatos.length < 6) return null;
+    const mediaLum = sumaLum / nCeldas;
+    const stdLum = Math.sqrt(Math.max(0, (sumaLum2 / nCeldas) - mediaLum * mediaLum));
+    if (stdLum < 10) return null;
 
-    const cx = candidatos.reduce((a, c) => a + c.x, 0) / candidatos.length;
-    const cy = candidatos.reduce((a, c) => a + c.y, 0) / candidatos.length;
-    const radioMax = Math.min(w, h) * 0.42;
-
-    const grupo = candidatos.filter(c => Math.hypot(c.x - cx, c.y - cy) <= radioMax);
-    if (grupo.length < 6) return null;
-
-    let minX = w, maxX = 0, minY = h, maxY = 0;
-    for (const c of grupo) {
-      if (c.x < minX) minX = c.x;
-      if (c.x > maxX) maxX = c.x;
-      if (c.y < minY) minY = c.y;
-      if (c.y > maxY) maxY = c.y;
+    // 2. Máscara de zonas oscuras (4 cuadrados negros de 4x4 cm) con umbral adaptativo (sol/nublado)
+    const umbralOscuro = mediaLum - Math.max(22, stdLum * 0.75);
+    const darkMask = new Uint8Array(nCeldas);
+    for (let i = 0; i < nCeldas; i++) {
+      if (lumGrid[i] <= umbralOscuro && satGrid[i] <= 0.48) {
+        darkMask[i] = 1;
+      }
     }
 
-    const ancho = maxX - minX;
-    const alto = maxY - minY;
-    const diam = (ancho + alto) / 2;
+    // 3. Extraer parches oscuros compactos (candidatos a los cuadrados negros)
+    const visitado = new Uint8Array(nCeldas);
+    const cola = new Int32Array(nCeldas);
+    const parches = [];
 
-    if (ancho < 16 || alto < 16) return null;
+    for (let i = 0; i < nCeldas; i++) {
+      if (!darkMask[i] || visitado[i]) continue;
+      let head = 0, tail = 0;
+      cola[tail++] = i;
+      visitado[i] = 1;
 
-    const relacionAspecto = Math.max(ancho, alto) / Math.max(1, Math.min(ancho, alto));
-    if (relacionAspecto > 1.75) return null;
+      let celdas = 0;
+      let minX = gw, maxX = 0, minY = gh, maxY = 0;
+      let sumX = 0, sumY = 0;
+      let tocaBorde = false;
 
+      while (head < tail) {
+        const curr = cola[head++];
+        const cx = curr % gw;
+        const cy = (curr / gw) | 0;
+        celdas++;
+        sumX += cx;
+        sumY += cy;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (cx === 0 || cx === gw - 1 || cy === 0 || cy === gh - 1) tocaBorde = true;
+
+        const vecinos = [
+          cx > 0 ? curr - 1 : -1,
+          cx < gw - 1 ? curr + 1 : -1,
+          cy > 0 ? curr - gw : -1,
+          cy < gh - 1 ? curr + gw : -1
+        ];
+        for (let v = 0; v < 4; v++) {
+          const nb = vecinos[v];
+          if (nb >= 0 && darkMask[nb] && !visitado[nb]) {
+            visitado[nb] = 1;
+            cola[tail++] = nb;
+          }
+        }
+      }
+
+      if (tocaBorde || celdas < 2 || celdas > 90) continue;
+
+      const wP = (maxX - minX + 1) * tamBloque;
+      const hP = (maxY - minY + 1) * tamBloque;
+      const asp = Math.max(wP, hP) / Math.max(1, Math.min(wP, hP));
+      if (asp > 1.75) continue;
+
+      // Cada cuadrado de 4x4 cm debe tener relleno compacto dentro de su caja
+      const relleno = (celdas * tamBloque * tamBloque) / Math.max(1, wP * hP);
+      if (relleno < 0.55) continue;
+
+      parches.push({
+        x: (sumX / celdas) * tamBloque,
+        y: (sumY / celdas) * tamBloque,
+        celdas
+      });
+    }
+
+    // Se requieren al menos 3 cuadrados negros visibles para anclar el plato de 35,6 cm
+    if (parches.length < 3) return null;
+
+    // 4. Buscar grupo coherente de hasta 4 cuadrados negros cerca del centro del encuadre
+    const centroX = w / 2;
+    const centroY = h / 2;
     const ref0 = diametro0Px || 52;
-    if (diam < ref0 * 0.3 || diam > ref0 * 2.5) return null;
+    const maxRadioGrupo = Math.max(28, ref0 * 1.15);
 
-    return diam;
+    let mejorGrupo = null;
+    let mejorScore = -1;
+
+    for (let i = 0; i < parches.length; i++) {
+      const ancla = parches[i];
+      const cerca = parches.filter(p => Math.hypot(p.x - ancla.x, p.y - ancla.y) <= maxRadioGrupo);
+      if (cerca.length < 3) continue;
+
+      cerca.sort((a, b) => b.celdas - a.celdas);
+      const top4 = cerca.slice(0, 4);
+
+      // Verificar que los cuadrados tengan tamaños similares entre sí (todos son 4x4 cm)
+      const maxCeldas = top4[0].celdas;
+      const minCeldas = top4[top4.length - 1].celdas;
+      if (minCeldas < maxCeldas * 0.35) continue;
+
+      let gMinX = w, gMaxX = 0, gMinY = h, gMaxY = 0, gSumX = 0, gSumY = 0;
+      for (const p of top4) {
+        if (p.x < gMinX) gMinX = p.x;
+        if (p.x > gMaxX) gMaxX = p.x;
+        if (p.y < gMinY) gMinY = p.y;
+        if (p.y > gMaxY) gMaxY = p.y;
+        gSumX += p.x;
+        gSumY += p.y;
+      }
+
+      const gCx = gSumX / top4.length;
+      const gCy = gSumY / top4.length;
+      const distCentro = Math.hypot(gCx - centroX, gCy - centroY);
+      const maxDistCentro = Math.min(w, h) * 0.34;
+      if (distCentro > maxDistCentro) continue;
+
+      const spanW = Math.max(10, gMaxX - gMinX);
+      const spanH = Math.max(10, gMaxY - gMinY);
+      const spanRatio = Math.max(spanW, spanH) / Math.max(1, Math.min(spanW, spanH));
+      if (spanRatio > 1.42) continue;
+
+      const score = (top4.length * 2) - (distCentro / Math.max(1, maxDistCentro)) - Math.abs(1 - spanRatio);
+      if (score > mejorScore) {
+        mejorScore = score;
+        mejorGrupo = { top4, spanW, spanH };
+      }
+    }
+
+    if (!mejorGrupo) return null;
+
+    // 5. Estimar diámetro total del plato de 35,6 cm a partir de la separación de los 4 cuadrados negros
+    const separacionMarcadores = (mejorGrupo.spanW + mejorGrupo.spanH) / 2;
+    const diamEstimado = separacionMarcadores * 1.45;
+
+    const minDiamPx = Math.max(16, ref0 * 0.35);
+    const maxDiamPx = Math.min(Math.min(w, h) * 0.88, ref0 * 2.4);
+    if (diamEstimado < minDiamPx || diamEstimado > maxDiamPx) return null;
+
+    return diamEstimado;
   }
 
   async function capturarDiametroCamara() {
@@ -611,14 +708,30 @@
       });
       video.srcObject = stream;
       await video.play();
-      estado.innerText = "Detectando plato...";
+      // Pausa breve para estabilizar exposición automática bajo sol o día nublado
+      await new Promise(r => setTimeout(r, 280));
+      estado.innerText = "Buscando plato...";
+
       const muestrasPx = [];
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 32; i++) {
         await new Promise(r => setTimeout(r, 70));
         const px = detectarDiametroPx(video, canvas);
-        if (px !== null) { muestrasPx.push(px); if (muestrasPx.length >= 3) break; }
+        if (px !== null) {
+          if (muestrasPx.length === 0) {
+            muestrasPx.push(px);
+          } else {
+            const ult = muestrasPx[muestrasPx.length - 1];
+            if (Math.abs(px - ult) / Math.max(1, ult) <= 0.09) {
+              muestrasPx.push(px);
+            } else {
+              muestrasPx.length = 0;
+              muestrasPx.push(px);
+            }
+          }
+          if (muestrasPx.length >= 4) break;
+        }
       }
-      if (!muestrasPx.length) return null;
+      if (muestrasPx.length < 4) return null;
       return Math.round((muestrasPx.reduce((a, b) => a + b, 0) / muestrasPx.length) * 10) / 10;
     } finally {
       if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
@@ -630,7 +743,10 @@
   async function calibrarCeroCamara() {
     try {
       const px = await capturarDiametroCamara();
-      if (!px) { mostrarAlerta("No se detectó el plato en 0 cm."); return; }
+      if (!px) {
+        mostrarAlerta("No se detectaron los 4 cuadrados negros del plato en 0 cm. Apuntá al centro del plato a " + distanciaCelularPlatoCm + " cm y volvé a intentar.");
+        return;
+      }
       diametro0Px = px;
       guardarStorage('pastagro_diametro_0_px', px);
       mostrarAlerta(`Referencia 0 cm calibrada (${px} px).`);
@@ -644,14 +760,14 @@
     try {
       const px = await capturarDiametroCamara();
       if (!px) {
-        estado.innerText = "No se detectó el plato. Acercá o ingresá cm manualmente.";
+        estado.innerText = "⚠️ No se detectó el plato. Apuntá a los 4 cuadrados negros del plato e intentá de nuevo.";
         return;
       }
       const distanciaCm = Math.round((distanciaCelularPlatoCm * (diametro0Px / Math.max(1, px))) * 10) / 10;
       const alturaCm = Math.max(0, Math.round((distanciaCelularPlatoCm - distanciaCm) * 10) / 10);
-      document.getElementById('alturaManual').value = distanciaCm;
-      registrarMuestra(distanciaCm);
-      estado.innerText = `Distancia cargada: ${distanciaCm} cm (altura pasto: ${alturaCm} cm)`;
+      document.getElementById('alturaManual').value = alturaCm;
+      registrarMuestra(alturaCm);
+      estado.innerText = `✅ Plato detectado: altura pasto ${alturaCm} cm (dist. ${distanciaCm} cm)`;
     } catch (e) {
       estado.innerText = "Error de cámara: " + (e.message || e);
     } finally {
