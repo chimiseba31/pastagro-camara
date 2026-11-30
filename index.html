@@ -552,18 +552,16 @@
 
     const mediaLum = sumaLum / nCeldas;
     const stdLum = Math.sqrt(Math.max(0, (sumaLum2 / nCeldas) - mediaLum * mediaLum));
-    if (stdLum < 12) return null;
+    if (stdLum < 11) return null;
 
-    // Máscara de marcas oscuras compactas (cuadrados alrededor del centro del plato)
-    const umbralOscuro = Math.min(mediaLum - Math.max(26, stdLum * 0.8), mediaLum * 0.72);
+    const umbralOscuro = Math.min(mediaLum - Math.max(24, stdLum * 0.75), mediaLum * 0.75);
     const darkMask = new Uint8Array(nCeldas);
     for (let i = 0; i < nCeldas; i++) {
-      if (lumGrid[i] <= umbralOscuro && satGrid[i] <= 0.45) {
+      if (lumGrid[i] <= umbralOscuro && satGrid[i] <= 0.48) {
         darkMask[i] = 1;
       }
     }
 
-    // Extraer parches oscuros compactos (excluyendo el barral largo o franjas alargadas)
     const visitado = new Uint8Array(nCeldas);
     const cola = new Int32Array(nCeldas);
     const parches = [];
@@ -608,15 +606,15 @@
         }
       }
 
-      if (tocaBorde || celdas < 2 || celdas > 75) continue;
+      if (tocaBorde || celdas < 1 || celdas > 140) continue;
 
       const wP = (maxX - minX + 1) * tamBloque;
       const hP = (maxY - minY + 1) * tamBloque;
       const asp = Math.max(wP, hP) / Math.max(1, Math.min(wP, hP));
-      if (asp > 1.7) continue;
+      if (asp > 1.85) continue;
 
       const relleno = (celdas * tamBloque * tamBloque) / Math.max(1, wP * hP);
-      if (relleno < 0.55) continue;
+      if (relleno < 0.48) continue;
 
       parches.push({
         x: (sumX / celdas) * tamBloque,
@@ -626,13 +624,12 @@
       });
     }
 
-    // Se requieren al menos 3 marcas visibles (tolera que el barral tape parte del 4to marcador)
     if (parches.length < 3) return null;
 
     const centroX = w / 2;
     const centroY = h / 2;
     const ref0 = diametro0Px || 52;
-    const maxRadioGrupo = Math.max(32, ref0 * 1.15);
+    const maxRadioGrupo = Math.max(44, ref0 * 1.6);
 
     let mejorGrupo = null;
     let mejorScore = -1;
@@ -647,7 +644,7 @@
 
       const maxCeldas = grupo[0].celdas;
       const minCeldas = grupo[grupo.length - 1].celdas;
-      if (minCeldas < maxCeldas * 0.35) continue;
+      if (minCeldas < maxCeldas * 0.25) continue;
 
       let gMinX = w, gMaxX = 0, gMinY = h, gMaxY = 0, gSumX = 0, gSumY = 0, gSumLum = 0;
       for (const p of grupo) {
@@ -663,31 +660,30 @@
       const gCx = gSumX / grupo.length;
       const gCy = gSumY / grupo.length;
       const distCentro = Math.hypot(gCx - centroX, gCy - centroY);
-      const maxDistCentro = Math.min(w, h) * 0.32;
+      const maxDistCentro = Math.min(w, h) * 0.36;
       if (distCentro > maxDistCentro) continue;
 
       const spanW = gMaxX - gMinX;
       const spanH = gMaxY - gMinY;
-      if (spanW < 14 || spanH < 14) continue;
+      if (spanW < 10 || spanH < 10) continue;
 
       const spanRatio = Math.max(spanW, spanH) / Math.max(1, Math.min(spanW, spanH));
-      if (spanRatio > 1.45) continue;
+      if (spanRatio > 1.55) continue;
 
-      // Verificar presencia de plato blanco claro en el entorno del grupo (evita falsos positivos en piso)
-      const pad = Math.max(8, Math.round(Math.max(spanW, spanH) * 0.35 / tamBloque));
+      const pad = Math.max(6, Math.round(Math.max(spanW, spanH) * 0.35 / tamBloque));
       const gx0 = Math.max(0, Math.floor(gMinX / tamBloque) - pad);
       const gx1 = Math.min(gw - 1, Math.ceil(gMaxX / tamBloque) + pad);
       const gy0 = Math.max(0, Math.floor(gMinY / tamBloque) - pad);
       const gy1 = Math.min(gh - 1, Math.ceil(gMaxY / tamBloque) + pad);
 
       let nClaro = 0, nTotalEntorno = 0, sumaClaro = 0;
-      const umbralPlatoClaro = Math.max(mediaLum + 18, 125);
+      const umbralPlatoClaro = Math.max(mediaLum + 12, 110);
       for (let gy = gy0; gy <= gy1; gy++) {
         for (let gx = gx0; gx <= gx1; gx++) {
           const idx = gy * gw + gx;
           if (!darkMask[idx]) {
             nTotalEntorno++;
-            if (lumGrid[idx] >= umbralPlatoClaro && satGrid[idx] <= 0.35) {
+            if (lumGrid[idx] >= umbralPlatoClaro && satGrid[idx] <= 0.42) {
               nClaro++;
               sumaClaro += lumGrid[idx];
             }
@@ -695,11 +691,10 @@
         }
       }
 
-      // Debe haber una porción clara significativa correspondiente al plato circular
-      if (nTotalEntorno < 6 || nClaro / nTotalEntorno < 0.32) continue;
+      if (nTotalEntorno < 4 || nClaro / nTotalEntorno < 0.25) continue;
       const lumClaro = sumaClaro / Math.max(1, nClaro);
       const lumMarcadores = gSumLum / grupo.length;
-      if (lumClaro - lumMarcadores < 45) continue;
+      if (lumClaro - lumMarcadores < 35) continue;
 
       const score = (nClaro / nTotalEntorno) * 2 + (grupo.length * 0.3) - (distCentro / Math.max(1, maxDistCentro)) - Math.abs(1 - spanRatio);
       if (score > mejorScore) {
@@ -713,11 +708,17 @@
     const separacionMarcadores = (mejorGrupo.spanW + mejorGrupo.spanH) / 2;
     const diamEstimado = separacionMarcadores * 1.45;
 
-    const minDiamPx = Math.max(18, ref0 * 0.4);
-    const maxDiamPx = Math.min(Math.min(w, h) * 0.85, ref0 * 2.2);
+    const minDiamPx = Math.max(14, ref0 * 0.32);
+    const maxDiamPx = Math.min(Math.min(w, h) * 0.92, ref0 * 3.2);
     if (diamEstimado < minDiamPx || diamEstimado > maxDiamPx) return null;
 
     return diamEstimado;
+  }
+
+  function mediana(arr) {
+    const s = arr.slice().sort((a, b) => a - b);
+    const mid = Math.floor(s.length / 2);
+    return s.length % 2 !== 0 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
   }
 
   async function capturarDiametroCamara() {
@@ -736,30 +737,29 @@
       });
       video.srcObject = stream;
       await video.play();
-      await new Promise(r => setTimeout(r, 280));
+      await new Promise(r => setTimeout(r, 250));
       estado.innerText = "Buscando plato...";
 
-      const muestrasPx = [];
-      for (let i = 0; i < 35; i++) {
-        await new Promise(r => setTimeout(r, 70));
+      const lecturas = [];
+      for (let i = 0; i < 36; i++) {
+        await new Promise(r => setTimeout(r, 65));
         const px = detectarDiametroPx(video, canvas);
         if (px !== null) {
-          if (muestrasPx.length === 0) {
-            muestrasPx.push(px);
+          if (lecturas.length === 0) {
+            lecturas.push(px);
           } else {
-            const ult = muestrasPx[muestrasPx.length - 1];
-            if (Math.abs(px - ult) / Math.max(1, ult) <= 0.08) {
-              muestrasPx.push(px);
-            } else {
-              muestrasPx.length = 0;
-              muestrasPx.push(px);
+            const refMed = mediana(lecturas);
+            if (Math.abs(px - refMed) / Math.max(1, refMed) <= 0.18) {
+              lecturas.push(px);
+            } else if (lecturas.length < 2) {
+              lecturas[0] = px;
             }
           }
-          if (muestrasPx.length >= 4) break;
+          if (lecturas.length >= 5) break;
         }
       }
-      if (muestrasPx.length < 4) return null;
-      return Math.round((muestrasPx.reduce((a, b) => a + b, 0) / muestrasPx.length) * 10) / 10;
+      if (lecturas.length < 2) return null;
+      return Math.round(mediana(lecturas) * 10) / 10;
     } finally {
       if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
       try { video.pause(); } catch (e) {}
