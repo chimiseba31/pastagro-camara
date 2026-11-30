@@ -168,7 +168,7 @@
       <video id="videoCam" autoplay playsinline muted></video>
       <canvas id="canvasProc" style="display:none;"></canvas>
       <div id="estadoCamara" style="font-size:0.82rem; color:var(--muted); margin-bottom:12px; text-align:center;">
-        Apuntá directo al plato (35,6 cm) con los 4 cuadrados negros y tocá Medir.
+        Apuntá directo al plato (35,6 cm) con los cuadrados de referencia y tocá Medir.
       </div>
 
       <label>Altura de pasto medida (cm)</label>
@@ -554,16 +554,16 @@
     const stdLum = Math.sqrt(Math.max(0, (sumaLum2 / nCeldas) - mediaLum * mediaLum));
     if (stdLum < 12) return null;
 
-    // Máscara de cuadrados negros (4x4 cm): oscuros frente a la escena y poco saturados
+    // Máscara de marcas oscuras compactas (cuadrados alrededor del centro del plato)
     const umbralOscuro = Math.min(mediaLum - Math.max(26, stdLum * 0.8), mediaLum * 0.72);
     const darkMask = new Uint8Array(nCeldas);
     for (let i = 0; i < nCeldas; i++) {
-      if (lumGrid[i] <= umbralOscuro && satGrid[i] <= 0.42) {
+      if (lumGrid[i] <= umbralOscuro && satGrid[i] <= 0.45) {
         darkMask[i] = 1;
       }
     }
 
-    // Extraer parches oscuros compactos
+    // Extraer parches oscuros compactos (excluyendo el barral largo o franjas alargadas)
     const visitado = new Uint8Array(nCeldas);
     const cola = new Int32Array(nCeldas);
     const parches = [];
@@ -613,10 +613,10 @@
       const wP = (maxX - minX + 1) * tamBloque;
       const hP = (maxY - minY + 1) * tamBloque;
       const asp = Math.max(wP, hP) / Math.max(1, Math.min(wP, hP));
-      if (asp > 1.65) continue;
+      if (asp > 1.7) continue;
 
       const relleno = (celdas * tamBloque * tamBloque) / Math.max(1, wP * hP);
-      if (relleno < 0.6) continue;
+      if (relleno < 0.55) continue;
 
       parches.push({
         x: (sumX / celdas) * tamBloque,
@@ -626,8 +626,8 @@
       });
     }
 
-    // Exigir al menos 4 cuadrados negros para no confundir con sombras o pasto en el piso
-    if (parches.length < 4) return null;
+    // Se requieren al menos 3 marcas visibles (tolera que el barral tape parte del 4to marcador)
+    if (parches.length < 3) return null;
 
     const centroX = w / 2;
     const centroY = h / 2;
@@ -640,17 +640,17 @@
     for (let i = 0; i < parches.length; i++) {
       const ancla = parches[i];
       const cerca = parches.filter(p => Math.hypot(p.x - ancla.x, p.y - ancla.y) <= maxRadioGrupo);
-      if (cerca.length < 4) continue;
+      if (cerca.length < 3) continue;
 
       cerca.sort((a, b) => b.celdas - a.celdas);
-      const top4 = cerca.slice(0, 4);
+      const grupo = cerca.slice(0, Math.min(4, cerca.length));
 
-      const maxCeldas = top4[0].celdas;
-      const minCeldas = top4[3].celdas;
-      if (minCeldas < maxCeldas * 0.4) continue;
+      const maxCeldas = grupo[0].celdas;
+      const minCeldas = grupo[grupo.length - 1].celdas;
+      if (minCeldas < maxCeldas * 0.35) continue;
 
       let gMinX = w, gMaxX = 0, gMinY = h, gMaxY = 0, gSumX = 0, gSumY = 0, gSumLum = 0;
-      for (const p of top4) {
+      for (const p of grupo) {
         if (p.x < gMinX) gMinX = p.x;
         if (p.x > gMaxX) gMaxX = p.x;
         if (p.y < gMinY) gMinY = p.y;
@@ -660,42 +660,48 @@
         gSumLum += p.lum;
       }
 
-      const gCx = gSumX / 4;
-      const gCy = gSumY / 4;
+      const gCx = gSumX / grupo.length;
+      const gCy = gSumY / grupo.length;
       const distCentro = Math.hypot(gCx - centroX, gCy - centroY);
-      const maxDistCentro = Math.min(w, h) * 0.30;
+      const maxDistCentro = Math.min(w, h) * 0.32;
       if (distCentro > maxDistCentro) continue;
 
       const spanW = gMaxX - gMinX;
       const spanH = gMaxY - gMinY;
-      // Exigir separación real en ambos ejes (evita líneas o grupos puntuales)
       if (spanW < 14 || spanH < 14) continue;
 
       const spanRatio = Math.max(spanW, spanH) / Math.max(1, Math.min(spanW, spanH));
-      if (spanRatio > 1.38) continue;
+      if (spanRatio > 1.45) continue;
 
-      // Verificar que el interior encerrado por los 4 cuadrados sea claro (superficie del plato)
-      const gx0 = Math.max(0, Math.floor(gMinX / tamBloque));
-      const gx1 = Math.min(gw - 1, Math.ceil(gMaxX / tamBloque));
-      const gy0 = Math.max(0, Math.floor(gMinY / tamBloque));
-      const gy1 = Math.min(gh - 1, Math.ceil(gMaxY / tamBloque));
+      // Verificar presencia de plato blanco claro en el entorno del grupo (evita falsos positivos en piso)
+      const pad = Math.max(8, Math.round(Math.max(spanW, spanH) * 0.35 / tamBloque));
+      const gx0 = Math.max(0, Math.floor(gMinX / tamBloque) - pad);
+      const gx1 = Math.min(gw - 1, Math.ceil(gMaxX / tamBloque) + pad);
+      const gy0 = Math.max(0, Math.floor(gMinY / tamBloque) - pad);
+      const gy1 = Math.min(gh - 1, Math.ceil(gMaxY / tamBloque) + pad);
 
-      let sumaInt = 0, nInt = 0;
+      let nClaro = 0, nTotalEntorno = 0, sumaClaro = 0;
+      const umbralPlatoClaro = Math.max(mediaLum + 18, 125);
       for (let gy = gy0; gy <= gy1; gy++) {
         for (let gx = gx0; gx <= gx1; gx++) {
           const idx = gy * gw + gx;
           if (!darkMask[idx]) {
-            sumaInt += lumGrid[idx];
-            nInt++;
+            nTotalEntorno++;
+            if (lumGrid[idx] >= umbralPlatoClaro && satGrid[idx] <= 0.35) {
+              nClaro++;
+              sumaClaro += lumGrid[idx];
+            }
           }
         }
       }
-      if (nInt < 2) continue;
-      const lumInterior = sumaInt / nInt;
-      const lumMarcadores = gSumLum / 4;
-      if (lumInterior - lumMarcadores < 35) continue;
 
-      const score = (lumInterior - lumMarcadores) * 0.05 - (distCentro / Math.max(1, maxDistCentro)) - Math.abs(1 - spanRatio);
+      // Debe haber una porción clara significativa correspondiente al plato circular
+      if (nTotalEntorno < 6 || nClaro / nTotalEntorno < 0.32) continue;
+      const lumClaro = sumaClaro / Math.max(1, nClaro);
+      const lumMarcadores = gSumLum / grupo.length;
+      if (lumClaro - lumMarcadores < 45) continue;
+
+      const score = (nClaro / nTotalEntorno) * 2 + (grupo.length * 0.3) - (distCentro / Math.max(1, maxDistCentro)) - Math.abs(1 - spanRatio);
       if (score > mejorScore) {
         mejorScore = score;
         mejorGrupo = { spanW, spanH };
@@ -749,10 +755,10 @@
               muestrasPx.push(px);
             }
           }
-          if (muestrasPx.length >= 5) break;
+          if (muestrasPx.length >= 4) break;
         }
       }
-      if (muestrasPx.length < 5) return null;
+      if (muestrasPx.length < 4) return null;
       return Math.round((muestrasPx.reduce((a, b) => a + b, 0) / muestrasPx.length) * 10) / 10;
     } finally {
       if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
@@ -765,7 +771,7 @@
     try {
       const px = await capturarDiametroCamara();
       if (!px) {
-        mostrarAlerta("No se detectaron los 4 cuadrados negros del plato en 0 cm. Apuntá al centro del plato a " + distanciaCelularPlatoCm + " cm y volvé a intentar.");
+        mostrarAlerta("No se detectó el plato con claridad en 0 cm. Apuntá al plato a " + distanciaCelularPlatoCm + " cm y volvé a intentar.");
         return;
       }
       diametro0Px = px;
@@ -781,7 +787,7 @@
     try {
       const px = await capturarDiametroCamara();
       if (!px) {
-        estado.innerText = "⚠️ No se detectaron los 4 cuadrados del plato. Apuntá al plato y reintentá.";
+        estado.innerText = "⚠️ No se detectó el plato. Apuntá al plato y reintentá.";
         return;
       }
       const distanciaCm = Math.round((distanciaCelularPlatoCm * (diametro0Px / Math.max(1, px))) * 10) / 10;
